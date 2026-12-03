@@ -62,6 +62,17 @@ def _configure(_lib):
         ctypes.c_char_p, _f32_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int32,
         _f32_p, _f32_p, _f32_p, ctypes.c_int64, _f32_p, _c_char_pp,
     ]
+    _lib.macboost_dataset_create.restype = ctypes.c_void_p
+    _lib.macboost_dataset_create.argtypes = [
+        ctypes.c_char_p, _f32_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+        ctypes.c_void_p, _c_char_pp,
+    ]
+    _lib.macboost_dataset_append.restype = ctypes.c_int32
+    _lib.macboost_dataset_append.argtypes = [ctypes.c_void_p, _f32_p, ctypes.c_int64, _c_char_pp]
+    _lib.macboost_train_dataset.restype = ctypes.c_void_p
+    _lib.macboost_train_dataset.argtypes = [
+        ctypes.c_char_p, ctypes.c_void_p, _f32_p, _f32_p, ctypes.c_void_p, _f32_p, _c_char_pp,
+    ]
     _lib.macboost_select_features.restype = ctypes.c_int32
     _lib.macboost_select_features.argtypes = [
         ctypes.c_char_p, _f32_p, ctypes.c_int64, ctypes.c_int64, _f32_p, _f32_p,
@@ -154,11 +165,47 @@ class _Handle:
         return from_bytes(blob)
 
 
+class Dataset:
+    """A matrix binned in row chunks, so the raw floats never exist whole.
+    X needs only .shape and row slicing (a memmap, a lazy view). Pass
+    reference= to bin a validation set with the training set's edges."""
+
+    def __init__(self, X, max_bin=256, categorical_features=None, reference=None,
+                 chunk_rows=1 << 18):
+        self.rows, self.cols = X.shape
+        err = ctypes.c_char_p()
+        if reference is None:
+            cfg = {"num_bins": max_bin,
+                   "categorical_features": list(categorical_features or [])}
+            # the rows fit() takes its quantiles from
+            s = np.ascontiguousarray(X[::max(1, self.rows // 200_000)], dtype=np.float32)
+            self.ptr = _lib.macboost_dataset_create(
+                json.dumps(cfg).encode(), _f32(s), len(s), self.cols, self.rows,
+                None, ctypes.byref(err))
+        else:
+            self.ptr = _lib.macboost_dataset_create(
+                None, None, 0, self.cols, self.rows, reference.ptr, ctypes.byref(err))
+        if not self.ptr:
+            raise MacBoostError(_take_error(err))
+        for i in range(0, self.rows, chunk_rows):
+            c = np.ascontiguousarray(X[i:i + chunk_rows], dtype=np.float32)
+            if _lib.macboost_dataset_append(self.ptr, _f32(c), len(c), ctypes.byref(err)):
+                raise MacBoostError(_take_error(err))
+
+    def __del__(self):
+        if getattr(self, "ptr", None):
+            _lib.macboost_free(self.ptr)
+            self.ptr = None
+
+
 def train(config: dict, X, y, eval_set=None, sample_weight=None) -> _Handle:
+    binned = isinstance(X, Dataset)
+    if binned:
+        rows, cols = X.rows, X.cols
     # Row-major fast path: numpy's native layout goes straight through the
     # ABI with no transpose copy (the core strides over it during binning).
     # Warm starts still need the feature-major layout for seed predictions.
-    if "init_model" in config:
+    elif "init_model" in config:
         Xf, rows, cols = _feature_major(X)
         layout = 0
     else:
@@ -181,19 +228,28 @@ def train(config: dict, X, y, eval_set=None, sample_weight=None) -> _Handle:
     xv_ptr, yv_ptr, vrows = None, None, 0
     if eval_set is not None:
         Xv, yv = eval_set
-        Xvf, vrows, vcols = _feature_major(Xv)
+        if binned:
+            vrows, vcols = Xv.rows, Xv.cols
+        else:
+            Xvf, vrows, vcols = _feature_major(Xv)
         if vcols != cols:
             raise ValueError("eval_set feature count differs from X")
         yva = np.ascontiguousarray(np.asarray(yv, dtype=np.float32).ravel())
         if yva.shape[0] != vrows:
             raise ValueError("eval_set X/y row mismatch")
-        xv_ptr, yv_ptr = _f32(Xvf), _f32(yva)
+        xv_ptr, yv_ptr = Xv.ptr if binned else _f32(Xvf), _f32(yva)
 
     err = ctypes.c_char_p()
-    ptr = _lib.macboost_train(
-        json.dumps(config).encode(), _f32(Xf), rows, cols, layout, _f32(ya), w_ptr,
-        xv_ptr, vrows, yv_ptr, ctypes.byref(err),
-    )
+    if binned:
+        ptr = _lib.macboost_train_dataset(
+            json.dumps(config).encode(), X.ptr, _f32(ya), w_ptr, xv_ptr, yv_ptr,
+            ctypes.byref(err),
+        )
+    else:
+        ptr = _lib.macboost_train(
+            json.dumps(config).encode(), _f32(Xf), rows, cols, layout, _f32(ya), w_ptr,
+            xv_ptr, vrows, yv_ptr, ctypes.byref(err),
+        )
     if not ptr:
         raise MacBoostError(_take_error(err))
     return _Handle(ptr)

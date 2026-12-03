@@ -143,6 +143,97 @@ public func macboost_train(
     }
 }
 
+/// Start a chunked dataset of `rows` rows: edges from `sample` (row-major,
+/// every row used), or from `like` to share another dataset's.
+@_cdecl("macboost_dataset_create")
+public func macboost_dataset_create(
+    _ paramsJSON: UnsafePointer<CChar>?,
+    _ sample: UnsafePointer<Float>?, _ sampleRows: Int64, _ cols: Int64,
+    _ rows: Int64, _ like: UnsafeMutableRawPointer?,
+    _ err: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> UnsafeMutableRawPointer? {
+    do {
+        if let like {
+            let other = Unmanaged<ChunkedDataset>.fromOpaque(like).takeUnretainedValue()
+            return Unmanaged.passRetained(ChunkedDataset(rows: Int(rows), like: other)).toOpaque()
+        }
+        guard let sample, sampleRows > 0, cols > 0, rows > 0 else {
+            throw MacBoostError.internalError("null or empty dataset sample")
+        }
+        var cfg = CConfig()
+        if let paramsJSON {
+            let data = Data(String(cString: paramsJSON).utf8)
+            cfg = try JSONDecoder().decode(CConfig.self, from: data)
+        }
+        let ds = try MacBooster(params: makeParams(cfg)).makeDataset(
+            rows: Int(rows),
+            sample: MatrixView(base: sample, rows: Int(sampleRows), cols: Int(cols),
+                               rowMajor: true))
+        return Unmanaged.passRetained(ds).toOpaque()
+    } catch {
+        setError(err, "\(error)")
+        return nil
+    }
+}
+
+/// Bin the next `rows` rows (row-major) into the dataset.
+@_cdecl("macboost_dataset_append")
+public func macboost_dataset_append(
+    _ handle: UnsafeMutableRawPointer?,
+    _ x: UnsafePointer<Float>?, _ rows: Int64,
+    _ err: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> Int32 {
+    do {
+        guard let handle, let x, rows > 0 else {
+            throw MacBoostError.internalError("null or empty dataset chunk")
+        }
+        let ds = Unmanaged<ChunkedDataset>.fromOpaque(handle).takeUnretainedValue()
+        try ds.append(MatrixView(base: x, rows: Int(rows), cols: ds.cols, rowMajor: true))
+        return 0
+    } catch {
+        setError(err, "\(error)")
+        return 1
+    }
+}
+
+@_cdecl("macboost_train_dataset")
+public func macboost_train_dataset(
+    _ paramsJSON: UnsafePointer<CChar>?,
+    _ dataset: UnsafeMutableRawPointer?,
+    _ y: UnsafePointer<Float>?,
+    _ w: UnsafePointer<Float>?,
+    _ valid: UnsafeMutableRawPointer?, _ yValid: UnsafePointer<Float>?,
+    _ err: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?
+) -> UnsafeMutableRawPointer? {
+    do {
+        guard let dataset, let y else {
+            throw MacBoostError.internalError("null training data")
+        }
+        var cfg = CConfig()
+        if let paramsJSON {
+            let data = Data(String(cString: paramsJSON).utf8)
+            cfg = try JSONDecoder().decode(CConfig.self, from: data)
+        }
+        let ds = Unmanaged<ChunkedDataset>.fromOpaque(dataset).takeUnretainedValue()
+        let vs = valid.map { Unmanaged<ChunkedDataset>.fromOpaque($0).takeUnretainedValue() }
+        let b = try MacBooster(params: makeParams(cfg))
+        try b.fit(dataset: ds,
+                  labels: Array(UnsafeBufferPointer(start: y, count: ds.rows)),
+                  weights: w.map { Array(UnsafeBufferPointer(start: $0, count: ds.rows)) },
+                  valid: vs,
+                  validLabels: vs.map {
+                      Array(UnsafeBufferPointer(start: yValid, count: $0.rows))
+                  } ?? [],
+                  earlyStoppingRounds: cfg.early_stopping_rounds ?? 0,
+                  evalEvery: cfg.eval_every ?? 0,
+                  progress: cfg.verbose ?? false ? { print($0) } : nil)
+        return Unmanaged.passRetained(b).toOpaque()
+    } catch {
+        setError(err, "\(error)")
+        return nil
+    }
+}
+
 @_cdecl("macboost_select_features")
 public func macboost_select_features(
     _ paramsJSON: UnsafePointer<CChar>?,
@@ -406,7 +497,7 @@ public func macboost_warnings(_ handle: UnsafeMutableRawPointer?) -> UnsafeMutab
 @_cdecl("macboost_free")
 public func macboost_free(_ handle: UnsafeMutableRawPointer?) {
     guard let handle else { return }
-    Unmanaged<MacBooster>.fromOpaque(handle).release()
+    Unmanaged<AnyObject>.fromOpaque(handle).release()
 }
 
 @_cdecl("macboost_free_string")

@@ -11,10 +11,12 @@ tensors (e.g. PyTorch MPS) that expose neither to numpy.
 
 import numpy as np
 
+from ._core import Dataset
+
 
 def to_numpy(X):
     """Any array-like -> numpy array, zero-copy when the source allows."""
-    if X is None or isinstance(X, np.ndarray):
+    if X is None or isinstance(X, (np.ndarray, Dataset)):
         return X
     try:
         return np.asarray(X)           # buffer protocol / __array__ / lists

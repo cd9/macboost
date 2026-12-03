@@ -103,10 +103,70 @@ public struct EvalSet {
     public let featureMajor: [Float]
     public let rows: Int
     public let labels: [Float]
+    var bins: MTLBuffer?          // already binned (ChunkedDataset); featureMajor is empty
     public init(featureMajor: [Float], rows: Int, labels: [Float]) {
         self.featureMajor = featureMajor
         self.rows = rows
         self.labels = labels
+    }
+    init(bins: MTLBuffer, rows: Int, labels: [Float]) {
+        self.init(featureMajor: [], rows: rows, labels: labels)
+        self.bins = bins
+    }
+}
+
+/// A matrix binned in row chunks straight into GPU memory, so the raw floats
+/// never exist whole. Start one with MacBooster.makeDataset(rows:sample:), or
+/// from another dataset to bin a validation set with the training edges.
+public final class ChunkedDataset {
+    public let rows: Int
+    public let cols: Int
+    let booster: MacBooster
+    let binned: MacBooster.GPUBinned
+    private(set) var filled = 0
+
+    init(rows: Int, cols: Int, booster: MacBooster, edges: [Float]) {
+        self.rows = rows
+        self.cols = cols
+        self.booster = booster
+        binned = MacBooster.GPUBinned(
+            bins: booster.engine.makeBuffer(length: rows * ((cols + tileF - 1) / tileF) * tileF),
+            edges: edges, categorical: booster.params.categoricalFeatures,
+            numBins: booster.params.numBins)
+    }
+
+    public convenience init(rows: Int, like other: ChunkedDataset) {
+        self.init(rows: rows, cols: other.cols, booster: other.booster,
+                  edges: other.binned.edges)
+    }
+
+    /// Bin the next `chunk.rows` rows.
+    public func append(_ chunk: MatrixView) throws {
+        guard chunk.cols == cols, filled + chunk.rows <= rows else {
+            throw MacBoostError.invalidInput(
+                "chunk \(chunk.rows)x\(chunk.cols) does not fit at row \(filled) of \(rows)x\(cols)")
+        }
+        try booster.validateCategoricals(chunk, rows: chunk.rows, cols: cols)
+        let engine = booster.engine
+        var featFlags = [UInt8](repeating: 0, count: cols)
+        for f in binned.categorical { featFlags[f] = 1 }
+        let cb = engine.queue.makeCommandBuffer()!
+        engine.dispatch(cb, "bin_data",
+                        buffers: [engine.makeBuffer(bytes: chunk.base,
+                                                    length: chunk.rows * cols * 4),
+                                  engine.makeBuffer(binned.edges), binned.bins,
+                                  engine.makeBuffer(featFlags)],
+                        params: BinParams(numSamples: UInt32(rows),
+                                          numFeatures: UInt32(cols),
+                                          numBins: UInt32(binned.numBins),
+                                          rowStride: UInt32(chunk.rowStride),
+                                          colStride: UInt32(chunk.colStride)),
+                        grid: MTLSize(width: chunk.rows, height: cols, depth: 1),
+                        threadgroup: MTLSize(width: tgSize, height: 1, depth: 1),
+                        offsets: [0, 0, filled * tileF, 0])
+        cb.commit()
+        cb.waitUntilCompleted()
+        filled += chunk.rows
     }
 }
 
@@ -502,6 +562,36 @@ public final class MacBooster {
                              bins: bins, edges: edges)
     }
 
+    /// Start a ChunkedDataset of `rows` rows whose edges are the quantiles of
+    /// every row of `sample`.
+    public func makeDataset(rows: Int, sample: MatrixView) -> ChunkedDataset {
+        ChunkedDataset(rows: rows, cols: sample.cols, booster: self,
+                       edges: Binner.computeEdges(view: sample, numBins: params.numBins,
+                                                  categorical: params.categoricalFeatures,
+                                                  sampleCap: .max))
+    }
+
+    /// Train from ChunkedDatasets. `valid` must share `dataset`'s edges.
+    @discardableResult
+    public func fit(dataset: ChunkedDataset, labels: [Float], weights: [Float]? = nil,
+                    valid: ChunkedDataset? = nil, validLabels: [Float] = [],
+                    earlyStoppingRounds: Int = 0, evalEvery: Int = 0,
+                    progress: ((String) -> Void)? = nil) throws -> FitTimings {
+        guard dataset.filled == dataset.rows,
+              valid.map({ $0.filled == $0.rows && $0.binned.edges == dataset.binned.edges }) ?? true
+        else {
+            throw MacBoostError.invalidInput(
+                "dataset incomplete, or valid not binned with the training edges")
+        }
+        return try fitImpl(X: nil, prebinned: nil, gpuBinned: dataset.binned,
+                           rows: dataset.rows, cols: dataset.cols, labels: labels,
+                           weights: weights,
+                           valid: valid.map { EvalSet(bins: $0.binned.bins, rows: $0.rows,
+                                                      labels: validLabels) },
+                           earlyStoppingRounds: earlyStoppingRounds,
+                           evalEvery: evalEvery, initModel: nil, progress: progress)
+    }
+
     /// GPU-resident pre-binned input (feature selection's shadow matrix):
     /// tiled bin bytes that never exist host-side.
     struct GPUBinned {
@@ -533,7 +623,7 @@ public final class MacBooster {
             }
         }
         if let v = valid {
-            guard v.featureMajor.count == v.rows * cols else {
+            guard v.bins != nil || v.featureMajor.count == v.rows * cols else {
                 throw MacBoostError.invalidInput(
                     "valid X has \(v.featureMajor.count) values, expected \(v.rows * cols) " +
                     "(same feature count as training data)")
@@ -589,7 +679,7 @@ public final class MacBooster {
         let hasCats = !categorical.isEmpty
 
         if let X { try validateCategoricals(X, rows: rows, cols: cols) }
-        if let v = valid {
+        if let v = valid, v.bins == nil {
             try v.featureMajor.withUnsafeBufferPointer { vp in
                 try validateCategoricals(
                     MatrixView(base: vp.baseAddress!, rows: v.rows, cols: cols,
@@ -615,7 +705,9 @@ public final class MacBooster {
         var t0 = Clock.now()
         let edges: [Float]
         let binsBuf: MTLBuffer
-        let validBinsBuf = valid.map { engine.makeBuffer(length: $0.rows * numTiles * tileF) }
+        let validBinsBuf = valid.map {
+            $0.bins ?? engine.makeBuffer(length: $0.rows * numTiles * tileF)
+        }
         if let gb = gpuBinned {
             edges = gb.edges
             binsBuf = gb.bins
@@ -645,7 +737,7 @@ public final class MacBooster {
                                 threadgroup: MTLSize(width: tgSize, height: 1, depth: 1))
                 needsCommit = true
             }
-            if let v = valid, let vb = validBinsBuf {
+            if let v = valid, let vb = validBinsBuf, v.bins == nil {
                 let edgesBuf = engine.makeBuffer(edges)
                 let vxBuf = engine.makeBuffer(v.featureMajor)
                 engine.dispatch(cb, "bin_data",

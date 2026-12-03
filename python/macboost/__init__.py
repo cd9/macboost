@@ -26,7 +26,7 @@ model.set_projection(...). Raw-width X goes in at fit and predict.
 import numpy as np
 
 from . import _core, _interop
-from ._core import MacBoostError
+from ._core import Dataset, MacBoostError
 
 # scikit-learn is optional: when present, inheriting its base classes gives
 # full estimator-protocol compliance (__sklearn_tags__, clone, CV tooling).
@@ -41,7 +41,7 @@ except ImportError:
 
 from .projection import Projection
 
-__all__ = ["MacBoostRegressor", "MacBoostClassifier", "MacBoostError", "Projection"]
+__all__ = ["MacBoostRegressor", "MacBoostClassifier", "MacBoostError", "Projection", "Dataset"]
 __version__ = "1.6.3"
 
 # Native LightGBM / XGBoost spellings -> canonical macboost names.
